@@ -99,13 +99,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let trafficDashboard = TrafficDashboardViewController()
     private var localClickMonitor: Any?
     private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var panelAnimationGeneration: Int = 0
     private let statusItemLeftPadding: CGFloat = 4
     private let statusItemRightPadding: CGFloat = 1
 
     // 无箭头、纯正 macOS 菜单级液态玻璃悬浮面板
     private lazy var trafficPanel: NSPanel = {
+        let size = TrafficDashboardViewController.panelSize
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 304, height: 498),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -184,15 +187,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        panelAnimationGeneration += 1
         trafficDashboard.updateContent()
-        positionTrafficPanel()
+        let targetOrigin = computedPanelOrigin()
+        let startOrigin = NSPoint(x: targetOrigin.x, y: targetOrigin.y + 5)
+
+        trafficPanel.alphaValue = 0
+        trafficPanel.setFrameOrigin(startOrigin)
         trafficPanel.orderFrontRegardless()
+        trafficPanel.invalidateShadow()
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            trafficPanel.animator().alphaValue = 1
+            trafficPanel.animator().setFrameOrigin(targetOrigin)
+        } completionHandler: { [weak self] in
+            self?.trafficPanel.invalidateShadow()
+        }
+
         AppNetworkMonitor.shared.setDashboardVisible(true)
         installDismissMonitors()
     }
 
-    private func positionTrafficPanel() {
-        guard let buttonWindow = statusButton.window else { return }
+    private func computedPanelOrigin() -> NSPoint {
+        guard let buttonWindow = statusButton.window else { return .zero }
         let buttonRectInWindow = statusButton.convert(statusButton.bounds, to: nil)
         let buttonRect = buttonWindow.convertToScreen(buttonRectInWindow)
         let panelSize = trafficPanel.frame.size
@@ -200,11 +219,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var x = buttonRect.midX - panelSize.width / 2
         x = min(max(x, visibleFrame.minX + 8), visibleFrame.maxX - panelSize.width - 8)
-        var y = buttonRect.minY - panelSize.height - 4
+        var y = buttonRect.minY - panelSize.height - 7
         if y < visibleFrame.minY + 8 {
-            y = buttonRect.maxY + 4
+            y = buttonRect.maxY + 7
         }
-        trafficPanel.setFrameOrigin(NSPoint(x: x, y: y))
+        return NSPoint(x: x, y: y)
     }
 
     private func installDismissMonitors() {
@@ -213,10 +232,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             guard let self, self.trafficPanel.isVisible else { return event }
-            if event.window === self.trafficPanel || event.window === self.statusButton.window {
+            if event.window === self.trafficPanel
+                || event.window === self.statusButton.window
+                || self.trafficDashboard.ownsWindow(event.window) {
                 return event
             }
             self.hideTrafficPanel()
+            return event
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.trafficPanel.isVisible else { return event }
+            if event.keyCode == 53 { // Escape
+                self.hideTrafficPanel()
+                return nil
+            }
             return event
         }
 
@@ -227,16 +257,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func hideTrafficPanel() {
-        trafficPanel.orderOut(nil)
+    private func hideTrafficPanel(animated: Bool = true) {
+        trafficDashboard.dismissDetailPopover()
         AppNetworkMonitor.shared.setDashboardVisible(false)
         removeDismissMonitors()
+
+        guard trafficPanel.isVisible else { return }
+        if !animated {
+            trafficPanel.orderOut(nil)
+            trafficPanel.alphaValue = 1
+            return
+        }
+
+        panelAnimationGeneration += 1
+        let generation = panelAnimationGeneration
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.11
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            trafficPanel.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            guard let self, self.panelAnimationGeneration == generation else { return }
+            self.trafficPanel.orderOut(nil)
+            self.trafficPanel.alphaValue = 1
+        }
     }
 
     private func removeDismissMonitors() {
         if let monitor = localClickMonitor {
             NSEvent.removeMonitor(monitor)
             localClickMonitor = nil
+        }
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
         }
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -305,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
-        hideTrafficPanel()
+        hideTrafficPanel(animated: false)
         AppNetworkMonitor.shared.stopMonitoring()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)

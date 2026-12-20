@@ -81,4 +81,139 @@ final class ProcessIdentityTests: XCTestCase {
 
         XCTAssertEqual(bundleURL?.path, "/Applications/Dia.app")
     }
+
+    func testFullExecutableNameReplacesTruncatedNettopName() {
+        let resolved = ProcessIdentityResolver.fullExecutableName(
+            executablePath: "/usr/libexec/AirPlayXPCHelper",
+            rawName: "AirPlayXPCHelpe"
+        )
+        XCTAssertEqual(resolved, "AirPlayXPCHelper")
+    }
+
+    func testSystemServicePrefixesIncludeSbinAndCryptexes() {
+        XCTAssertTrue(ProcessIdentityResolver.isSystemServiceExecutable(at: "/sbin/nfsd"))
+        XCTAssertTrue(ProcessIdentityResolver.isSystemServiceExecutable(
+            at: "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking"
+        ))
+        XCTAssertFalse(ProcessIdentityResolver.isSystemInternalPath("/System/Applications/Passwords.app/Contents/MacOS/Passwords"))
+        XCTAssertFalse(ProcessIdentityResolver.isSystemInternalPath("/Applications/Dia.app/Contents/MacOS/Dia"))
+    }
+
+    func testScriptLabelDisambiguatesGenericDaemonFiles() {
+        let label = ProcessIdentityResolver.scriptLabel(
+            executableName: "node",
+            arguments: [
+                "/opt/homebrew/opt/node@22/bin/node",
+                "/Users/example/.claude/skills/claude-to-im-skill/dist/daemon.mjs",
+            ]
+        )
+        XCTAssertEqual(label, "claude-to-im-skill")
+    }
+
+    func testScriptLabelSkipsBunSubcommandAndPreloadFlag() {
+        let label = ProcessIdentityResolver.scriptLabel(
+            executableName: "magpie-bun",
+            arguments: [
+                "/Users/example/.cache/magpie/bun/1.4.5/magpie-bun",
+                "run",
+                "--preload",
+                "/Users/example/.cache/magpie/plugin-host/opens-abc.js",
+                "/Users/example/.cache/magpie/plugin-host/host-xyz.js",
+            ]
+        )
+        XCTAssertEqual(label, "host-xyz")
+    }
+
+    func testScriptLabelSupportsPythonModule() {
+        let label = ProcessIdentityResolver.scriptLabel(
+            executableName: "python3",
+            arguments: ["/usr/bin/python3", "-m", "http.server", "8080"]
+        )
+        XCTAssertEqual(label, "http.server")
+    }
+
+    func testOwningAppBundleFromArgumentsIgnoresSystemInternalAndFlags() {
+        let bundleURL = ProcessIdentityResolver.owningApplicationBundleURL(inArguments: [
+            "node",
+            "--config",
+            "/System/Library/foo.app/Contents/Resources/cfg.json",
+            "/Applications/MyTool.app/Contents/Resources/worker.js",
+        ])
+        XCTAssertEqual(bundleURL?.path, "/Applications/MyTool.app")
+    }
+
+    func testSystemServiceDetailLabelPrefersLaunchAgentLabel() {
+        let detail = ProcessIdentityResolver.systemServiceDetailLabel(
+            executableName: "cloudflared",
+            arguments: ["/opt/homebrew/bin/cloudflared", "tunnel", "run"],
+            launchAgentLabel: "com.sparcar.comment-tunnel"
+        )
+        XCTAssertEqual(detail, "sparcar.comment-tunnel (cloudflared)")
+    }
+
+    func testShouldShowBreakdownOnlyWhenUseful() {
+        XCTAssertFalse(TrafficDashboardViewController.shouldShowBreakdown(parentName: "Dia", childNames: ["Dia"]))
+        XCTAssertTrue(TrafficDashboardViewController.shouldShowBreakdown(parentName: "Dia", childNames: ["Browser Helper (Aperitif)"]))
+        XCTAssertTrue(TrafficDashboardViewController.shouldShowBreakdown(parentName: "System Services", childNames: ["mDNSResponder"]))
+        XCTAssertTrue(TrafficDashboardViewController.shouldShowBreakdown(parentName: "magpie", childNames: ["magpie", "magpie-bun"]))
+    }
+
+    func testKernelSocketPortParsesIPv4AndIPv6Endpoints() {
+        XCTAssertEqual(ProcessIdentityResolver.kernelSocketPort(fromEndpoint: "udp4 *:2049<->*:*"), 2049)
+        XCTAssertEqual(ProcessIdentityResolver.kernelSocketPort(fromEndpoint: "tcp4 10.0.0.2:2049<->10.0.0.5:51234"), 2049)
+        XCTAssertEqual(ProcessIdentityResolver.kernelSocketPort(fromEndpoint: "udp6 *.319<->*.*"), 319)
+        XCTAssertEqual(ProcessIdentityResolver.kernelSocketPort(fromEndpoint: "udp6 ::.2049<->*.*"), 2049)
+        XCTAssertNil(ProcessIdentityResolver.kernelSocketPort(fromEndpoint: "invalid"))
+    }
+
+    func testParseNFSMountsHandlesSpacesAndIPv6() {
+        let output = """
+        All mounts on localhost:
+        nas.local:/Volumes/External Drive/media
+        [fe80::1]:/Users/alice/Videos
+        """
+        let mounts = ProcessIdentityResolver.parseNFSMounts(fromShowmountOutput: output)
+        XCTAssertEqual(mounts.count, 2)
+        XCTAssertEqual(mounts[0].client, "nas.local")
+        XCTAssertEqual(mounts[0].exportPath, "/Volumes/External Drive/media")
+        XCTAssertEqual(mounts[1].client, "fe80::1")
+        XCTAssertEqual(mounts[1].exportPath, "/Users/alice/Videos")
+    }
+
+    func testParseNFSExportPathsIgnoresComments() {
+        let content = """
+        # comment line
+        "/Volumes/Data/Movies" -ro -alldirs 10.0.0.5
+        /Users/alice/Public -ro
+        """
+        let paths = ProcessIdentityResolver.parseNFSExportPaths(fromExportsFile: content)
+        XCTAssertEqual(paths, ["/Volumes/Data/Movies", "/Users/alice/Public"])
+    }
+
+    func testNFSDetailLabelIsGenericAndHumanReadable() {
+        XCTAssertEqual(
+            ProcessIdentityResolver.nfsDetailLabel(
+                mounts: [(client: "10.0.0.5", exportPath: "/Volumes/Data/Movies")],
+                exportPaths: [],
+                protoLabel: "UDP 2049"
+            ),
+            "10.0.0.5 · Movies"
+        )
+        XCTAssertEqual(
+            ProcessIdentityResolver.nfsDetailLabel(
+                mounts: [],
+                exportPaths: ["/Users/alice/Videos"],
+                protoLabel: "UDP 2049"
+            ),
+            "Videos (UDP 2049)"
+        )
+        XCTAssertEqual(
+            ProcessIdentityResolver.nfsDetailLabel(
+                mounts: [],
+                exportPaths: [],
+                protoLabel: "UDP 2049"
+            ),
+            "NFS Server (UDP 2049)"
+        )
+    }
 }

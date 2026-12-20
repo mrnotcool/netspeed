@@ -16,6 +16,32 @@ struct ProcessIdentity {
     let bundleURL: URL?
     let aliases: Set<String>
     let category: Category
+    let detailLabel: String
+
+    init(
+        stableID: String,
+        displayName: String,
+        icon: NSImage,
+        bundleURL: URL?,
+        aliases: Set<String>,
+        category: Category,
+        detailLabel: String = ""
+    ) {
+        self.stableID = stableID
+        self.displayName = displayName
+        self.icon = icon
+        self.bundleURL = bundleURL
+        self.aliases = aliases
+        self.category = category
+        self.detailLabel = detailLabel.isEmpty ? displayName : detailLabel
+    }
+}
+
+struct LaunchAgentEntry {
+    let label: String
+    let associatedBundleIdentifiers: [String]
+    let resolvedExecutablePath: String?
+    let resolvedScriptPath: String?
 }
 
 final class ProcessIdentityResolver {
@@ -26,24 +52,94 @@ final class ProcessIdentityResolver {
         let identity: ProcessIdentity
     }
 
-    static let systemServicesDisplayName = "System Services"
+    private struct LaunchAgentCache {
+        let loadedAt: Date
+        let byExecutablePath: [String: [LaunchAgentEntry]]
+        let byScriptPath: [String: LaunchAgentEntry]
+        let bundleURLByIdentifier: [String: URL]
+    }
 
-    private static let systemServicePathPrefixes = [
-        "/usr/libexec/",
-        "/usr/sbin/",
+    private struct NFSMountCache {
+        let loadedAt: Date
+        let mounts: [(client: String, exportPath: String)]
+        let exportPaths: [String]
+    }
+
+    private typealias ResponsiblePIDFunction = @convention(c) (pid_t) -> pid_t
+
+    private static let responsiblePIDFunction: ResponsiblePIDFunction? = {
+        guard let handle = dlopen(nil, RTLD_NOW),
+              let symbol = dlsym(handle, "responsibility_get_pid_responsible_for_pid") else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: ResponsiblePIDFunction.self)
+    }()
+
+    static let systemServicesID = "system-services"
+    static let systemServicesDisplayName = "System Services"
+    static let nfsServiceID = "kernel-service:nfs"
+    static let nfsServiceDisplayName = "NFS Share"
+
+    private static let systemInternalPathPrefixes = [
         "/System/Library/",
-        "/System/Cryptexes/App/usr/libexec/",
-        "/System/Cryptexes/App/System/Library/",
+        "/System/Cryptexes/",
+        "/System/Volumes/Preboot/Cryptexes/",
         "/Library/Apple/System/Library/",
     ]
+
+    private static let systemServicePathPrefixes = systemInternalPathPrefixes + [
+        "/usr/libexec/",
+        "/usr/sbin/",
+        "/sbin/",
+        "/bin/",
+        "/usr/local/libexec/",
+    ]
+
+    private static let interpreterNames: Set<String> = [
+        "node", "nodejs", "bun", "deno",
+        "python", "python2", "python3",
+        "ruby", "perl", "php", "java",
+        "sh", "bash", "zsh", "osascript",
+        "tsx", "ts-node",
+    ]
+
+    private static let interpreterFlagsWithValue: Set<String> = [
+        "-r", "--require", "--preload", "--loader", "--import",
+        "--env-file", "--env-file-if-exists", "--config", "--conditions",
+        "--cwd", "--experimental-loader", "-e", "--eval", "-p", "--print",
+        "-c", "-W", "-X", "-I", "--target", "--token", "-t",
+        "--password", "--secret", "--key", "-cp", "-classpath", "--module-path",
+    ]
+
+    private static let genericScriptFilenames: Set<String> = [
+        "index", "main", "daemon", "server", "app", "cli", "run", "start",
+        "entry", "worker", "bot", "agent", "bridge", "autostart", "launcher",
+        "host", "service", "bootstrap", "bundle", "mod",
+    ]
+
+    private static let genericDirectoryNames: Set<String> = [
+        "dist", "build", "out", "bin", "src", "lib", "scripts", "script",
+        "app", "pkg", "cjs", "esm", "mjs", "js", "ts", "node_modules",
+        "libexec", "share", "opt", "var", "tmp", "usr", "local", "home", "users",
+    ]
+
+    private static let xpcAppNameSuffixes = [
+        " Networking",
+        " Web Content",
+        " Graphics and Media",
+    ]
+
+    private static let launchAgentCacheTTL: TimeInterval = 300
+    private static let nfsMountCacheTTL: TimeInterval = 60
 
     let systemServicesIcon = ProcessIdentityResolver.coreTypesIcon(
         named: "ToolbarCustomizeIcon.icns",
         fallbackSymbolName: "wrench.and.screwdriver.fill"
     )
-    private let genericExecutableIcon = ProcessIdentityResolver.coreTypesIcon(
-        named: "ExecutableBinaryIcon.icns",
-        fallbackSymbolName: "terminal"
+    let nfsServiceIcon = ProcessIdentityResolver.systemExtensionIcon(
+        at: "/System/Library/ExtensionKit/Extensions/Network.appex",
+        fallbackCoreTypesName: "GenericNetworkIcon.icns",
+        fallbackSymbolName: "globe"
     )
     private let cacheLock = NSLock()
     private var identityCache: [String: ProcessIdentity] = [:]
@@ -53,6 +149,8 @@ final class ProcessIdentityResolver {
     private var applicationIconCache: [String: NSImage] = [:]
     private var namedIconCache: [String: NSImage] = [:]
     private var processIdentityCache: [Int32: CachedProcessIdentity] = [:]
+    private var launchAgentCache: LaunchAgentCache?
+    private var nfsMountCache: NFSMountCache?
 
     func resolve(pid: Int32, rawName: String) -> ProcessIdentity {
         let processInfo = getProcessInfo(pid: pid).flatMap { info in
@@ -84,58 +182,109 @@ final class ProcessIdentityResolver {
             return identity
         }
 
-        let executablePath = getExecutablePath(pid: pid)
-
-        // Prefer the bundle that directly owns the executable. This also resolves
-        // Mac App Store iOS wrappers to their embedded application bundle.
-        if let executablePath,
-           let bundleURL = Self.owningApplicationBundleURL(containingExecutableAt: executablePath) {
-            return cache(applicationIdentity(bundleURL: bundleURL))
+        if pid == 0 || rawName == "kernel_task" {
+            return cache(systemServicesIdentity(rawName: rawName, detailLabel: "kernel_task"))
         }
 
-        // Helper processes commonly inherit their public identity from a parent app.
-        var currentPID = pid
-        var depth = 0
-        while depth < 5 && currentPID > 1 {
-            if let runningApp = NSRunningApplication(processIdentifier: currentPID) {
-                if let outerURL = runningApp.bundleURL {
-                    return cache(applicationIdentity(bundleURL: applicationIdentityBundleURL(at: outerURL)))
-                }
-                if let localizedName = runningApp.localizedName, !localizedName.isEmpty {
-                    return cache(ProcessIdentity(
-                        stableID: "process:\(normalize(localizedName))",
-                        displayName: localizedName,
-                        icon: runningApp.icon ?? icon(appName: localizedName, pid: currentPID),
-                        bundleURL: nil,
-                        aliases: [localizedName],
-                        category: .executable
-                    ))
+        let executablePath = getExecutablePath(pid: pid)
+        let fullName = Self.fullExecutableName(executablePath: executablePath, rawName: rawName)
+        let isSystemInternal = executablePath.map { Self.isSystemInternalPath($0) } ?? false
+
+        // 1. Prefer the app bundle that directly owns the executable (excluding
+        //    /System/Library/* XPC/helpers so responsible app attribution wins first).
+        if let executablePath,
+           !isSystemInternal,
+           let bundleURL = Self.owningApplicationBundleURL(containingExecutableAt: executablePath) {
+            return cache(applicationIdentity(bundleURL: bundleURL, detailLabel: fullName))
+        }
+
+        // Lazy argv inspection only for non-app, non-system-internal executables.
+        var cachedArguments: [String]?
+        func processArguments() -> [String] {
+            if let cachedArguments { return cachedArguments }
+            let args = getProcessArguments(pid: pid) ?? []
+            cachedArguments = args
+            return args
+        }
+
+        var cachedDetailLabel: String?
+        func computedDetailLabel() -> String {
+            if let cachedDetailLabel { return cachedDetailLabel }
+            let label: String
+            if isSystemInternal {
+                label = fullName
+            } else {
+                let args = processArguments()
+                if let script = Self.scriptLabel(executableName: fullName, arguments: args) {
+                    label = "\(script) (\(fullName))"
+                } else {
+                    label = fullName
                 }
             }
+            cachedDetailLabel = label
+            return label
+        }
+
+        // 2. macOS responsible PID attribution (handles WebKit Networking XPC,
+        //    magpie-bun, language_server, and child scripts launched by an app).
+        if let responsiblePID = getResponsiblePID(pid: pid),
+           responsiblePID > 1,
+           responsiblePID != pid,
+           let identity = resolveApplicationIdentity(forPID: responsiblePID, detailLabel: computedDetailLabel()) {
+            return cache(identity)
+        }
+
+        // 3. Fallback for WebKit/XPC helpers whose localizedName carries the host app name.
+        if let runningApp = NSRunningApplication(processIdentifier: pid),
+           let localizedName = runningApp.localizedName,
+           let hostIdentity = resolveHostApplication(forXPCName: localizedName, detailLabel: localizedName) {
+            return cache(hostIdentity)
+        }
+
+        // 4. Parent PID chain walk checking both executable bundle paths and NSRunningApplication.
+        var currentPID = pid
+        var depth = 0
+        while depth < 8 && currentPID > 1 {
             guard let parentPID = getParentPID(pid: currentPID), parentPID > 1 else { break }
+            if let identity = resolveApplicationIdentity(forPID: parentPID, detailLabel: computedDetailLabel()) {
+                return cache(identity)
+            }
             currentPID = parentPID
             depth += 1
         }
 
-        if let executablePath, isSystemServiceExecutable(at: executablePath) {
-            return cache(ProcessIdentity(
-                stableID: "system-services",
-                displayName: Self.systemServicesDisplayName,
-                icon: systemServicesIcon,
-                bundleURL: nil,
-                aliases: [rawName, Self.systemServicesDisplayName],
-                category: .systemServices
-            ))
+        // 5. System daemon executables go straight to System Services with full name.
+        if let executablePath, Self.isSystemServiceExecutable(at: executablePath) {
+            return cache(systemServicesIdentity(rawName: rawName, detailLabel: fullName))
         }
 
-        return cache(ProcessIdentity(
-            stableID: "process:\(normalize(rawName))",
-            displayName: rawName,
-            icon: icon(appName: rawName, pid: pid),
-            bundleURL: nil,
-            aliases: [rawName],
-            category: .executable
-        ))
+        // 6. Inspect arguments and LaunchAgent/LaunchDaemon plists for orphaned tools/scripts.
+        let args = processArguments()
+        if let argBundleURL = Self.owningApplicationBundleURL(inArguments: args),
+           FileManager.default.fileExists(atPath: argBundleURL.path) {
+            return cache(applicationIdentity(bundleURL: argBundleURL, detailLabel: computedDetailLabel()))
+        }
+
+        let launchAgentMatch = matchLaunchAgent(executablePath: executablePath, arguments: args)
+        if let match = launchAgentMatch,
+           let bundleURL = resolveBundleURL(forIdentifiers: match.associatedBundleIdentifiers) {
+            let detail = Self.systemServiceDetailLabel(
+                executableName: fullName,
+                arguments: args,
+                launchAgentLabel: match.label
+            )
+            return cache(applicationIdentity(bundleURL: bundleURL, detailLabel: detail))
+        }
+
+        // 7. Anything that cannot be attributed to a real app is consolidated into
+        //    System Services (never showing a bare terminal icon), preserving a
+        //    disambiguated detail label for tooltips and breakdown inspection.
+        let detail = Self.systemServiceDetailLabel(
+            executableName: fullName,
+            arguments: args,
+            launchAgentLabel: launchAgentMatch?.label
+        )
+        return cache(systemServicesIdentity(rawName: rawName, detailLabel: detail))
     }
 
     func retainProcessIdentities(for processIDs: Set<Int32>) {
@@ -148,11 +297,23 @@ final class ProcessIdentityResolver {
         if appName == Self.systemServicesDisplayName {
             return systemServicesIcon
         }
+        if appName == Self.nfsServiceDisplayName {
+            return nfsServiceIcon
+        }
 
         if pid > 0,
            let executablePath = getExecutablePath(pid: pid),
+           !Self.isSystemInternalPath(executablePath),
            let bundleURL = Self.owningApplicationBundleURL(containingExecutableAt: executablePath) {
             return iconForApplication(at: bundleURL)
+        }
+
+        if pid > 0,
+           let responsiblePID = getResponsiblePID(pid: pid),
+           responsiblePID > 1,
+           responsiblePID != pid,
+           let identity = resolveApplicationIdentity(forPID: responsiblePID, detailLabel: appName) {
+            return identity.icon
         }
 
         if pid > 0,
@@ -164,12 +325,11 @@ final class ProcessIdentityResolver {
         if pid > 0 {
             var currentPID = pid
             var depth = 0
-            while depth < 5 && currentPID > 1 {
-                if let runningApp = NSRunningApplication(processIdentifier: currentPID),
-                   let icon = runningApp.icon {
-                    return icon
+            while depth < 8 && currentPID > 1 {
+                guard let parentPID = getParentPID(pid: currentPID), parentPID > 1 else { break }
+                if let identity = resolveApplicationIdentity(forPID: parentPID, detailLabel: appName) {
+                    return identity.icon
                 }
-                guard let parentPID = getParentPID(pid: currentPID) else { break }
                 currentPID = parentPID
                 depth += 1
             }
@@ -214,13 +374,13 @@ final class ProcessIdentityResolver {
             }
         }
 
-        return cacheNamedIcon(genericExecutableIcon)
+        return cacheNamedIcon(systemServicesIcon)
     }
 
     func installedApplicationAliasIndex() -> IdentityAliasIndex {
         var index = IdentityAliasIndex()
         index.add(
-            stableID: "system-services",
+            stableID: Self.systemServicesID,
             displayName: Self.systemServicesDisplayName,
             aliases: [Self.systemServicesDisplayName]
         )
@@ -259,66 +419,365 @@ final class ProcessIdentityResolver {
         cacheLock.unlock()
     }
 
-    private func normalize(_ value: String) -> String {
-        IdentityAliasIndex.normalize(value)
+    func resolveKernelSocketIdentity(endpoint: String) -> ProcessIdentity {
+        let port = Self.kernelSocketPort(fromEndpoint: endpoint)
+        let protoLabel = Self.kernelSocketProtocolLabel(fromEndpoint: endpoint)
+
+        if port == 2049 {
+            let info = loadNFSMountCacheIfNeeded()
+            let detail = Self.nfsDetailLabel(
+                mounts: info.mounts,
+                exportPaths: info.exportPaths,
+                protoLabel: protoLabel
+            )
+            return ProcessIdentity(
+                stableID: Self.nfsServiceID,
+                displayName: Self.nfsServiceDisplayName,
+                icon: nfsServiceIcon,
+                bundleURL: nil,
+                aliases: [Self.nfsServiceDisplayName, detail, "NFS"],
+                category: .executable,
+                detailLabel: detail
+            )
+        }
+
+        if port == 319 || port == 320 {
+            return systemServicesIdentity(
+                rawName: "kernel_task",
+                detailLabel: "PTP Time Sync (kernel_task)"
+            )
+        }
+
+        let detail = protoLabel.isEmpty ? "kernel_task" : "kernel_task (\(protoLabel))"
+        return systemServicesIdentity(rawName: "kernel_task", detailLabel: detail)
     }
 
-    private func applicationIdentity(bundleURL: URL) -> ProcessIdentity {
-        let identityURL = applicationIdentityBundleURL(at: bundleURL)
-        let cacheKey = identityURL.resolvingSymlinksInPath().standardizedFileURL.path
+    // MARK: - Pure Attribution Helpers (Unit-Testable)
 
+    static func kernelSocketPort(fromEndpoint endpoint: String) -> Int? {
+        guard let arrowRange = endpoint.range(of: "<->") else { return nil }
+        let localPart = endpoint[..<arrowRange.lowerBound].trimmingCharacters(in: .whitespaces)
+        let addressPart = localPart.split(separator: " ", omittingEmptySubsequences: true).last.map(String.init) ?? localPart
+        guard let separatorIndex = addressPart.lastIndex(where: { $0 == ":" || $0 == "." }) else { return nil }
+        let portString = addressPart[addressPart.index(after: separatorIndex)...]
+        return Int(portString)
+    }
+
+    static func kernelSocketProtocolLabel(fromEndpoint endpoint: String) -> String {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespaces)
+        let proto = trimmed.split(separator: " ", omittingEmptySubsequences: true).first.map(String.init)?.uppercased() ?? ""
+        if let port = kernelSocketPort(fromEndpoint: endpoint) {
+            return proto.isEmpty ? "port \(port)" : "\(proto) \(port)"
+        }
+        return proto
+    }
+
+    static func parseNFSMounts(fromShowmountOutput output: String) -> [(client: String, exportPath: String)] {
+        var results: [(client: String, exportPath: String)] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("All mounts on ") { continue }
+
+            let client: String
+            let exportPath: String
+            if line.hasPrefix("["),
+               let closing = line.range(of: "]:") {
+                client = String(line[line.index(after: line.startIndex)..<closing.lowerBound])
+                exportPath = String(line[closing.upperBound...]).trimmingCharacters(in: .whitespaces)
+            } else if let colon = line.firstIndex(of: ":") {
+                client = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                exportPath = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            } else {
+                continue
+            }
+
+            if !client.isEmpty && !exportPath.isEmpty {
+                results.append((client: client, exportPath: exportPath))
+            }
+        }
+        return results
+    }
+
+    static func parseNFSExportPaths(fromExportsFile content: String) -> [String] {
+        var paths: [String] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            let exportPath: String
+            if line.hasPrefix("\""),
+               let endQuote = line.dropFirst().firstIndex(of: "\"") {
+                exportPath = String(line[line.index(after: line.startIndex)..<endQuote])
+            } else if let firstSpace = line.firstIndex(where: { $0.isWhitespace }) {
+                exportPath = String(line[..<firstSpace])
+            } else {
+                exportPath = line
+            }
+
+            if exportPath.hasPrefix("/") && !paths.contains(exportPath) {
+                paths.append(exportPath)
+            }
+        }
+        return paths
+    }
+
+    static func nfsDetailLabel(
+        mounts: [(client: String, exportPath: String)],
+        exportPaths: [String],
+        protoLabel: String
+    ) -> String {
+        if !mounts.isEmpty {
+            var uniqueClients: [String] = []
+            var uniqueShares: [String] = []
+            for mount in mounts {
+                if !uniqueClients.contains(mount.client) {
+                    uniqueClients.append(mount.client)
+                }
+                let shareName = URL(fileURLWithPath: mount.exportPath).lastPathComponent
+                if !shareName.isEmpty && !uniqueShares.contains(shareName) {
+                    uniqueShares.append(shareName)
+                }
+            }
+            let clientSummary: String
+            if uniqueClients.count == 1 {
+                clientSummary = uniqueClients[0]
+            } else if uniqueClients.count == 2 {
+                clientSummary = "\(uniqueClients[0]), \(uniqueClients[1])"
+            } else {
+                clientSummary = "\(uniqueClients.count) clients"
+            }
+            if uniqueShares.count == 1 {
+                return "\(clientSummary) · \(uniqueShares[0])"
+            }
+            if !uniqueShares.isEmpty {
+                return "\(clientSummary) · \(uniqueShares.count) shares"
+            }
+            return clientSummary
+        }
+
+        if !exportPaths.isEmpty {
+            let names = exportPaths.map { URL(fileURLWithPath: $0).lastPathComponent }.filter { !$0.isEmpty }
+            if names.count == 1 {
+                return protoLabel.isEmpty ? names[0] : "\(names[0]) (\(protoLabel))"
+            }
+            if names.count > 1 {
+                return protoLabel.isEmpty ? "\(names.count) exports" : "\(names.count) exports (\(protoLabel))"
+            }
+        }
+
+        return protoLabel.isEmpty ? "NFS Server" : "NFS Server (\(protoLabel))"
+    }
+
+    private func loadNFSMountCacheIfNeeded() -> NFSMountCache {
+        let now = Date()
         cacheLock.lock()
-        if let cached = identityCache[cacheKey] {
+        if let existing = nfsMountCache,
+           now.timeIntervalSince(existing.loadedAt) < Self.nfsMountCacheTTL {
             cacheLock.unlock()
-            return cached
+            return existing
         }
         cacheLock.unlock()
 
-        let displayName = applicationDisplayName(at: identityURL)
-        let info = appInfoDictionary(at: identityURL)
-        let bundleIdentifier = info?["CFBundleIdentifier"] as? String
-        let stableID = Self.stableID(bundleIdentifier: bundleIdentifier, bundleURL: identityURL)
-
-        let identity = ProcessIdentity(
-            stableID: stableID,
-            displayName: displayName,
-            icon: iconForApplication(at: identityURL),
-            bundleURL: identityURL,
-            aliases: applicationAliases(at: identityURL),
-            category: .application
-        )
-
-        cacheLock.lock()
-        if let cached = identityCache[cacheKey] {
-            cacheLock.unlock()
-            return cached
+        var mounts: [(client: String, exportPath: String)] = []
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/showmount")
+        task.arguments = ["-a"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        if (try? task.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            if let output = String(data: data, encoding: .utf8) {
+                mounts = Self.parseNFSMounts(fromShowmountOutput: output)
+            }
         }
-        identityCache[cacheKey] = identity
+
+        var exportPaths: [String] = []
+        if let content = try? String(contentsOfFile: "/etc/exports", encoding: .utf8) {
+            exportPaths = Self.parseNFSExportPaths(fromExportsFile: content)
+        }
+
+        let cache = NFSMountCache(loadedAt: now, mounts: mounts, exportPaths: exportPaths)
+        cacheLock.lock()
+        nfsMountCache = cache
         cacheLock.unlock()
-        return identity
+        return cache
     }
 
-    private func getProcessInfo(pid: Int32) -> proc_bsdinfo? {
-        var info = proc_bsdinfo()
-        let size = MemoryLayout<proc_bsdinfo>.size
-        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
-        return result == size ? info : nil
-    }
-
-    private func getParentPID(pid: Int32) -> Int32? {
-        getProcessInfo(pid: pid).map { Int32($0.pbi_ppid) }
-    }
-
-    private func getExecutablePath(pid: Int32) -> String? {
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(MAXPATHLEN))
-        defer { buffer.deallocate() }
-        guard proc_pidpath(pid, buffer, UInt32(MAXPATHLEN)) > 0 else { return nil }
-        return String(cString: buffer)
-    }
-
-    private func isSystemServiceExecutable(at path: String) -> Bool {
+    static func isSystemInternalPath(_ path: String) -> Bool {
         let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        return Self.systemServicePathPrefixes.contains { standardizedPath.hasPrefix($0) }
+        return systemInternalPathPrefixes.contains { standardizedPath.hasPrefix($0) }
+    }
+
+    static func isSystemServiceExecutable(at path: String) -> Bool {
+        let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        return systemServicePathPrefixes.contains { standardizedPath.hasPrefix($0) }
+    }
+
+    static func fullExecutableName(executablePath: String?, rawName: String) -> String {
+        guard let executablePath, !executablePath.isEmpty else {
+            return rawName
+        }
+        let name = URL(fileURLWithPath: executablePath).lastPathComponent
+        return name.isEmpty ? rawName : name
+    }
+
+    static func isInterpreterName(_ executableName: String) -> Bool {
+        let lower = executableName.lowercased()
+        if interpreterNames.contains(lower) {
+            return true
+        }
+        if lower.hasSuffix("-bun") || lower.hasSuffix("-node") || lower.hasSuffix("-deno") {
+            return true
+        }
+        if lower.hasPrefix("python3.") || lower.hasPrefix("python2.") || lower.hasPrefix("node@") {
+            return true
+        }
+        return false
+    }
+
+    static func scriptPath(from arguments: [String], executableName: String) -> String? {
+        guard isInterpreterName(executableName), arguments.count > 1 else {
+            return nil
+        }
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--" {
+                index += 1
+                break
+            }
+            if arg == "-jar", index + 1 < arguments.count {
+                return arguments[index + 1]
+            }
+            if arg == "-m" {
+                return nil
+            }
+            if interpreterFlagsWithValue.contains(arg) {
+                index += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            // Skip runtime subcommands like `bun run <script>` or `deno run <script>`.
+            if (arg == "run" || arg == "exec" || arg == "serve" || arg == "start"),
+               !arg.contains("/"),
+               index + 1 < arguments.count {
+                index += 1
+                continue
+            }
+            return arg
+        }
+        if index < arguments.count, !arguments[index].hasPrefix("-") {
+            return arguments[index]
+        }
+        return nil
+    }
+
+    static func scriptLabel(executableName: String, arguments: [String]) -> String? {
+        guard isInterpreterName(executableName), arguments.count > 1 else {
+            return nil
+        }
+
+        // Check python -m <module> first.
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "-m", index + 1 < arguments.count {
+                let module = arguments[index + 1]
+                if !module.isEmpty && !module.hasPrefix("-") {
+                    return module
+                }
+            }
+            if interpreterFlagsWithValue.contains(arg) {
+                index += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            break
+        }
+
+        guard let target = scriptPath(from: arguments, executableName: executableName),
+              !target.isEmpty else {
+            return nil
+        }
+
+        return friendlyScriptName(fromPath: target)
+    }
+
+    static func friendlyScriptName(fromPath path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        let baseName = url.deletingPathExtension().lastPathComponent
+        let cleanBase = baseName.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+
+        if !cleanBase.isEmpty && !genericScriptFilenames.contains(cleanBase.lowercased()) {
+            return cleanBase
+        }
+
+        let directoryComponents = url.deletingLastPathComponent().pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+        for component in directoryComponents.reversed() {
+            let clean = component.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if clean.isEmpty { continue }
+            if genericDirectoryNames.contains(clean.lowercased()) { continue }
+            return clean
+        }
+
+        return nil
+    }
+
+    static func owningApplicationBundleURL(inArguments arguments: [String]) -> URL? {
+        guard arguments.count > 1 else { return nil }
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if interpreterFlagsWithValue.contains(arg) {
+                index += 2
+                continue
+            }
+            if arg.hasPrefix("/"),
+               !isSystemInternalPath(arg),
+               let bundleURL = owningApplicationBundleURL(containingExecutableAt: arg) {
+                return bundleURL
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    static func friendlyLaunchAgentLabel(_ label: String) -> String {
+        let prefixes = ["homebrew.mxcl.", "com.", "org.", "net.", "io.", "dev."]
+        for prefix in prefixes where label.lowercased().hasPrefix(prefix) {
+            let stripped = String(label.dropFirst(prefix.count))
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return label
+    }
+
+    static func systemServiceDetailLabel(
+        executableName: String,
+        arguments: [String],
+        launchAgentLabel: String?
+    ) -> String {
+        if let launchAgentLabel, !launchAgentLabel.isEmpty {
+            let shortLabel = friendlyLaunchAgentLabel(launchAgentLabel)
+            if shortLabel.lowercased() == executableName.lowercased() {
+                return executableName
+            }
+            return "\(shortLabel) (\(executableName))"
+        }
+        if let script = scriptLabel(executableName: executableName, arguments: arguments) {
+            return "\(script) (\(executableName))"
+        }
+        return executableName
     }
 
     static func owningApplicationBundleURL(containingExecutableAt path: String) -> URL? {
@@ -344,6 +803,310 @@ final class ProcessIdentityResolver {
         }
         return "bundle-path:\(bundleURL.standardizedFileURL.path.lowercased())"
     }
+
+    // MARK: - Private Resolution Helpers
+
+    private func normalize(_ value: String) -> String {
+        IdentityAliasIndex.normalize(value)
+    }
+
+    private func systemServicesIdentity(rawName: String, detailLabel: String) -> ProcessIdentity {
+        ProcessIdentity(
+            stableID: Self.systemServicesID,
+            displayName: Self.systemServicesDisplayName,
+            icon: systemServicesIcon,
+            bundleURL: nil,
+            aliases: [rawName, detailLabel, Self.systemServicesDisplayName],
+            category: .systemServices,
+            detailLabel: detailLabel
+        )
+    }
+
+    private func resolveApplicationIdentity(forPID targetPID: Int32, detailLabel: String) -> ProcessIdentity? {
+        if let targetPath = getExecutablePath(pid: targetPID),
+           let bundleURL = Self.owningApplicationBundleURL(containingExecutableAt: targetPath),
+           !Self.isSystemInternalPath(bundleURL.path) {
+            return applicationIdentity(bundleURL: bundleURL, detailLabel: detailLabel)
+        }
+
+        if let runningApp = NSRunningApplication(processIdentifier: targetPID),
+           let outerURL = runningApp.bundleURL {
+            if outerURL.pathExtension.lowercased() == "app",
+               !Self.isSystemInternalPath(outerURL.path) {
+                return applicationIdentity(
+                    bundleURL: applicationIdentityBundleURL(at: outerURL),
+                    detailLabel: detailLabel
+                )
+            }
+            if let owningURL = Self.owningApplicationBundleURL(containingExecutableAt: outerURL.path),
+               !Self.isSystemInternalPath(owningURL.path) {
+                return applicationIdentity(bundleURL: owningURL, detailLabel: detailLabel)
+            }
+        }
+
+        return nil
+    }
+
+    private func resolveHostApplication(forXPCName localizedName: String, detailLabel: String) -> ProcessIdentity? {
+        guard let suffix = Self.xpcAppNameSuffixes.first(where: { localizedName.hasSuffix($0) }) else {
+            return nil
+        }
+        let candidateName = normalize(String(localizedName.dropLast(suffix.count)))
+        guard !candidateName.isEmpty else { return nil }
+
+        for app in NSWorkspace.shared.runningApplications {
+            guard let appName = app.localizedName,
+                  normalize(appName) == candidateName,
+                  let bundleURL = app.bundleURL,
+                  bundleURL.pathExtension.lowercased() == "app" else { continue }
+            return applicationIdentity(
+                bundleURL: applicationIdentityBundleURL(at: bundleURL),
+                detailLabel: detailLabel
+            )
+        }
+        return nil
+    }
+
+    private func applicationIdentity(bundleURL: URL, detailLabel: String = "") -> ProcessIdentity {
+        let identityURL = applicationIdentityBundleURL(at: bundleURL)
+        let cacheKey = identityURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        cacheLock.lock()
+        let baseIdentity: ProcessIdentity
+        if let cached = identityCache[cacheKey] {
+            baseIdentity = cached
+            cacheLock.unlock()
+        } else {
+            cacheLock.unlock()
+            let displayName = applicationDisplayName(at: identityURL)
+            let info = appInfoDictionary(at: identityURL)
+            let bundleIdentifier = info?["CFBundleIdentifier"] as? String
+            let stableID = Self.stableID(bundleIdentifier: bundleIdentifier, bundleURL: identityURL)
+
+            let created = ProcessIdentity(
+                stableID: stableID,
+                displayName: displayName,
+                icon: iconForApplication(at: identityURL),
+                bundleURL: identityURL,
+                aliases: applicationAliases(at: identityURL),
+                category: .application,
+                detailLabel: displayName
+            )
+
+            cacheLock.lock()
+            if let cached = identityCache[cacheKey] {
+                baseIdentity = cached
+            } else {
+                identityCache[cacheKey] = created
+                baseIdentity = created
+            }
+            cacheLock.unlock()
+        }
+
+        let finalDetail = detailLabel.isEmpty ? baseIdentity.displayName : detailLabel
+        if finalDetail == baseIdentity.detailLabel {
+            return baseIdentity
+        }
+        return ProcessIdentity(
+            stableID: baseIdentity.stableID,
+            displayName: baseIdentity.displayName,
+            icon: baseIdentity.icon,
+            bundleURL: baseIdentity.bundleURL,
+            aliases: baseIdentity.aliases,
+            category: baseIdentity.category,
+            detailLabel: finalDetail
+        )
+    }
+
+    private func getResponsiblePID(pid: Int32) -> Int32? {
+        guard let fn = Self.responsiblePIDFunction else { return nil }
+        let responsible = fn(pid)
+        return responsible > 0 ? responsible : nil
+    }
+
+    private func getProcessInfo(pid: Int32) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.size
+        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
+        return result == size ? info : nil
+    }
+
+    private func getParentPID(pid: Int32) -> Int32? {
+        getProcessInfo(pid: pid).map { Int32($0.pbi_ppid) }
+    }
+
+    private func getExecutablePath(pid: Int32) -> String? {
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(MAXPATHLEN))
+        defer { buffer.deallocate() }
+        guard proc_pidpath(pid, buffer, UInt32(MAXPATHLEN)) > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private func getProcessArguments(pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size >= MemoryLayout<Int32>.size,
+              size <= 1_048_576 else { return nil }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0,
+              size >= MemoryLayout<Int32>.size else { return nil }
+
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0, argc <= 1024 else { return nil }
+
+        var index = MemoryLayout<Int32>.size
+        // Skip executable path string and trailing NUL padding.
+        while index < size && buffer[index] != 0 { index += 1 }
+        while index < size && buffer[index] == 0 { index += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 64)))
+        for _ in 0..<argc {
+            guard index < size else { break }
+            let start = index
+            while index < size && buffer[index] != 0 { index += 1 }
+            if let arg = String(bytes: buffer[start..<index], encoding: .utf8) {
+                args.append(arg)
+            }
+            while index < size && buffer[index] == 0 { index += 1 }
+        }
+        return args
+    }
+
+    // MARK: - LaunchAgent / LaunchDaemon Index
+
+    private func loadLaunchAgentCacheIfNeeded() -> LaunchAgentCache {
+        let now = Date()
+        cacheLock.lock()
+        if let existing = launchAgentCache,
+           now.timeIntervalSince(existing.loadedAt) < Self.launchAgentCacheTTL {
+            cacheLock.unlock()
+            return existing
+        }
+        cacheLock.unlock()
+
+        let directories = [
+            "\(NSHomeDirectory())/Library/LaunchAgents",
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons",
+        ]
+
+        var byExecutablePath: [String: [LaunchAgentEntry]] = [:]
+        var byScriptPath: [String: LaunchAgentEntry] = [:]
+
+        for dir in directories {
+            let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for fileURL in files where fileURL.pathExtension.lowercased() == "plist" {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+                      let dict = plist as? [String: Any],
+                      let label = dict["Label"] as? String,
+                      !label.isEmpty else { continue }
+
+                var associatedIDs: [String] = []
+                if let single = dict["AssociatedBundleIdentifiers"] as? String {
+                    associatedIDs = [single]
+                } else if let list = dict["AssociatedBundleIdentifiers"] as? [String] {
+                    associatedIDs = list
+                }
+
+                let programArgs = (dict["ProgramArguments"] as? [String]) ?? []
+                let rawExecutable = (dict["Program"] as? String) ?? programArgs.first
+                let resolvedExec = rawExecutable.map {
+                    URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+                }
+                let execName = resolvedExec.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+                let rawScript = Self.scriptPath(from: programArgs, executableName: execName)
+                let resolvedScript = rawScript.map {
+                    URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+                }
+
+                let entry = LaunchAgentEntry(
+                    label: label,
+                    associatedBundleIdentifiers: associatedIDs,
+                    resolvedExecutablePath: resolvedExec,
+                    resolvedScriptPath: resolvedScript
+                )
+
+                if let resolvedExec {
+                    byExecutablePath[resolvedExec, default: []].append(entry)
+                }
+                if let resolvedScript {
+                    byScriptPath[resolvedScript] = entry
+                }
+            }
+        }
+
+        var bundleURLByIdentifier: [String: URL] = [:]
+        for directory in applicationSearchDirectories() {
+            guard let children = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for outerURL in children where outerURL.pathExtension.lowercased() == "app" {
+                let identityURL = applicationIdentityBundleURL(at: outerURL)
+                if let identifier = appInfoDictionary(at: identityURL)?["CFBundleIdentifier"] as? String,
+                   !identifier.isEmpty {
+                    bundleURLByIdentifier[identifier.lowercased()] = identityURL
+                }
+            }
+        }
+
+        let cache = LaunchAgentCache(
+            loadedAt: now,
+            byExecutablePath: byExecutablePath,
+            byScriptPath: byScriptPath,
+            bundleURLByIdentifier: bundleURLByIdentifier
+        )
+
+        cacheLock.lock()
+        launchAgentCache = cache
+        cacheLock.unlock()
+        return cache
+    }
+
+    private func matchLaunchAgent(executablePath: String?, arguments: [String]) -> LaunchAgentEntry? {
+        guard let executablePath else { return nil }
+        let cache = loadLaunchAgentCacheIfNeeded()
+        let resolvedExec = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().standardizedFileURL.path
+        let execName = URL(fileURLWithPath: resolvedExec).lastPathComponent
+
+        if let rawScript = Self.scriptPath(from: arguments, executableName: execName) {
+            let resolvedScript = URL(fileURLWithPath: rawScript).resolvingSymlinksInPath().standardizedFileURL.path
+            if let entry = cache.byScriptPath[resolvedScript] {
+                return entry
+            }
+        }
+
+        if let candidates = cache.byExecutablePath[resolvedExec], candidates.count == 1 {
+            return candidates.first
+        }
+
+        return nil
+    }
+
+    private func resolveBundleURL(forIdentifiers identifiers: [String]) -> URL? {
+        guard !identifiers.isEmpty else { return nil }
+        let cache = loadLaunchAgentCacheIfNeeded()
+        for identifier in identifiers {
+            if let url = cache.bundleURLByIdentifier[identifier.lowercased()] {
+                return url
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Bundle & Icon Helpers
 
     private func applicationIdentityBundleURL(at outerURL: URL) -> URL {
         appBundleURLs(at: outerURL).first {
@@ -395,6 +1158,7 @@ final class ProcessIdentityResolver {
             "/Applications",
             "/System/Applications",
             "/System/Applications/Utilities",
+            "/Library/Input Methods",
             "\(NSHomeDirectory())/Applications",
         ]
         return paths.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -597,6 +1361,17 @@ final class ProcessIdentityResolver {
         applicationIconCache[cacheKey] = icon
         cacheLock.unlock()
         return icon
+    }
+
+    private static func systemExtensionIcon(
+        at path: String,
+        fallbackCoreTypesName: String,
+        fallbackSymbolName: String
+    ) -> NSImage {
+        if FileManager.default.fileExists(atPath: path) {
+            return NSWorkspace.shared.icon(forFile: path)
+        }
+        return coreTypesIcon(named: fallbackCoreTypesName, fallbackSymbolName: fallbackSymbolName)
     }
 
     private static func coreTypesIcon(named filename: String, fallbackSymbolName: String) -> NSImage {
