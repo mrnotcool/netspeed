@@ -1276,31 +1276,151 @@ final class ProcessIdentityResolver {
         return []
     }
 
-    private func normalizedIOSIcon(_ image: NSImage) -> NSImage {
-        let side = max(image.size.width, image.size.height)
-        guard side > 0 else { return image }
+    static func opaqueContentMetrics(
+        of image: NSImage,
+        sampleSize: Int = 64,
+        alphaThreshold: CGFloat = 0.15
+    ) -> (normalizedRect: NSRect, cornersOpaque: Bool)? {
+        guard sampleSize > 4,
+              image.size.width > 0,
+              image.size.height > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: sampleSize,
+                  pixelsHigh: sampleSize,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bytesPerRow: 0,
+                  bitsPerPixel: 0
+              ),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else {
+            return nil
+        }
 
-        let canvasSize = NSSize(width: side, height: side)
-        let inset = side * 0.065
-        let iconRect = NSRect(
-            x: inset,
-            y: inset,
-            width: side - inset * 2,
-            height: side - inset * 2
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        NSColor.clear.setFill()
+        NSRect(x: 0, y: 0, width: sampleSize, height: sampleSize).fill()
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: sampleSize, height: sampleSize),
+            from: .zero,
+            operation: .copy,
+            fraction: 1
         )
-        let cornerRadius = iconRect.width * 0.22
+        NSGraphicsContext.restoreGraphicsState()
 
+        var minX = sampleSize
+        var maxX = -1
+        var minY = sampleSize
+        var maxY = -1
+        for y in 0..<sampleSize {
+            for x in 0..<sampleSize {
+                let alpha = rep.colorAt(x: x, y: y)?.alphaComponent ?? 0
+                if alpha > alphaThreshold {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+
+        let size = CGFloat(sampleSize)
+        // NSBitmapImageRep colorAt(x:y:) uses a top-left origin; convert to bottom-left NSImage space.
+        let rect = NSRect(
+            x: CGFloat(minX) / size,
+            y: CGFloat(sampleSize - 1 - maxY) / size,
+            width: CGFloat(maxX - minX + 1) / size,
+            height: CGFloat(maxY - minY + 1) / size
+        )
+
+        let cornerCoords = [
+            (0, 0),
+            (sampleSize - 1, 0),
+            (0, sampleSize - 1),
+            (sampleSize - 1, sampleSize - 1),
+        ]
+        let cornersOpaque = cornerCoords.allSatisfy { x, y in
+            (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.85
+        }
+        return (rect, cornersOpaque)
+    }
+
+    static func normalizedAppIcon(_ image: NSImage) -> NSImage {
+        let side = max(image.size.width, image.size.height, 128)
+        guard image.size.width > 0,
+              image.size.height > 0,
+              let metrics = opaqueContentMetrics(of: image) else {
+            return image
+        }
+
+        let contentRect = metrics.normalizedRect
+        let targetSpan: CGFloat = 0.824
+
+        // Full-bleed unpadded square icons (e.g. wrapped iOS app PNGs):
+        // inset and mask to a native macOS squircle matching standard optical size.
+        if contentRect.width >= 0.96 && contentRect.height >= 0.96 && metrics.cornersOpaque {
+            let canvasSize = NSSize(width: side, height: side)
+            let drawSide = side * targetSpan
+            let inset = (side - drawSide) / 2
+            let iconRect = NSRect(x: inset, y: inset, width: drawSide, height: drawSide)
+            let cornerRadius = iconRect.width * 0.225
+
+            let normalized = NSImage(size: canvasSize, flipped: false) { _ in
+                NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
+
+                NSBezierPath(
+                    roundedRect: iconRect,
+                    xRadius: cornerRadius,
+                    yRadius: cornerRadius
+                ).addClip()
+                NSGraphicsContext.current?.imageInterpolation = .high
+                image.draw(in: iconRect, from: .zero, operation: .copy, fraction: 1)
+                return true
+            }
+            normalized.isTemplate = false
+            return normalized
+        }
+
+        // Already within standard macOS optical padding (~76%–88%), including Mac Catalyst
+        // apps like Infuse/Messages/Maps that declare UIDeviceFamily: keep original untouched.
+        let maxSpan = max(contentRect.width, contentRect.height)
+        if maxSpan >= 0.76 && maxSpan <= 0.88 {
+            return image
+        }
+
+        // Over-padded (tiny) or unpadded transparent icons: recenter and scale visible
+        // content uniformly to match macOS standard icon proportions.
+        let sourceRect = NSRect(
+            x: contentRect.minX * image.size.width,
+            y: contentRect.minY * image.size.height,
+            width: contentRect.width * image.size.width,
+            height: contentRect.height * image.size.height
+        )
+        let maxSourceDim = max(sourceRect.width, sourceRect.height)
+        guard maxSourceDim > 0 else { return image }
+
+        let scale = (side * targetSpan) / maxSourceDim
+        let destSize = NSSize(width: sourceRect.width * scale, height: sourceRect.height * scale)
+        let destRect = NSRect(
+            x: (side - destSize.width) / 2,
+            y: (side - destSize.height) / 2,
+            width: destSize.width,
+            height: destSize.height
+        )
+        let canvasSize = NSSize(width: side, height: side)
         let normalized = NSImage(size: canvasSize, flipped: false) { _ in
             NSGraphicsContext.saveGraphicsState()
             defer { NSGraphicsContext.restoreGraphicsState() }
-
-            NSBezierPath(
-                roundedRect: iconRect,
-                xRadius: cornerRadius,
-                yRadius: cornerRadius
-            ).addClip()
             NSGraphicsContext.current?.imageInterpolation = .high
-            image.draw(in: iconRect, from: .zero, operation: .copy, fraction: 1)
+            image.draw(in: destRect, from: sourceRect, operation: .copy, fraction: 1)
             return true
         }
         normalized.isTemplate = false
@@ -1309,8 +1429,6 @@ final class ProcessIdentityResolver {
 
     private func declaredIcon(at bundleURL: URL) -> NSImage? {
         guard let info = appInfoDictionary(at: bundleURL) else { return nil }
-        let isIOSApplication = (info["LSRequiresIPhoneOS"] as? Bool == true)
-            || info["UIDeviceFamily"] != nil
         let resourceURLs = [
             bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true),
             bundleURL.appendingPathComponent("Resources", isDirectory: true),
@@ -1327,8 +1445,9 @@ final class ProcessIdentityResolver {
             for resourceURL in resourceURLs {
                 for filename in filenames {
                     let iconURL = resourceURL.appendingPathComponent(filename)
-                    if let image = NSImage(contentsOf: iconURL) {
-                        return isIOSApplication ? normalizedIOSIcon(image) : image
+                    if let image = NSImage(contentsOf: iconURL),
+                       Self.opaqueContentMetrics(of: image) != nil {
+                        return Self.normalizedAppIcon(image)
                     }
                 }
             }
@@ -1356,7 +1475,9 @@ final class ProcessIdentityResolver {
                 return icon
             }
         }
-        icon = NSWorkspace.shared.icon(forFile: (bundleURLs.first ?? outerURL).path)
+        icon = Self.normalizedAppIcon(
+            NSWorkspace.shared.icon(forFile: (bundleURLs.first ?? outerURL).path)
+        )
         cacheLock.lock()
         applicationIconCache[cacheKey] = icon
         cacheLock.unlock()

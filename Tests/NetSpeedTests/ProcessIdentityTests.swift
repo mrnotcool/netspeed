@@ -216,4 +216,48 @@ final class ProcessIdentityTests: XCTestCase {
             "NFS Server (UDP 2049)"
         )
     }
+
+    func testNormalizedAppIconInsetsFullBleedIOSSquare() {
+        let size = NSSize(width: 128, height: 128)
+        let fullBleed = NSImage(size: size, flipped: false) { rect in
+            NSColor.systemRed.setFill()
+            rect.fill()
+            return true
+        }
+        let normalized = ProcessIdentityResolver.normalizedAppIcon(fullBleed)
+        let metrics = ProcessIdentityResolver.opaqueContentMetrics(of: normalized)
+        XCTAssertNotNil(metrics)
+        XCTAssertFalse(metrics!.cornersOpaque)
+        XCTAssertGreaterThan(metrics!.normalizedRect.width, 0.78)
+        XCTAssertLessThan(metrics!.normalizedRect.width, 0.87)
+    }
+
+    func testNormalizedAppIconPreservesStandardMacOSPaddedIcon() {
+        let size = NSSize(width: 128, height: 128)
+        let padded = NSImage(size: size, flipped: false) { _ in
+            NSColor.clear.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            NSColor.systemBlue.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 12, y: 12, width: 104, height: 104), xRadius: 22, yRadius: 22).fill()
+            return true
+        }
+        let normalized = ProcessIdentityResolver.normalizedAppIcon(padded)
+        XCTAssertTrue(normalized === padded)
+    }
+
+    func testNormalizedAppIconExpandsOverPaddedIcon() {
+        let size = NSSize(width: 128, height: 128)
+        let tiny = NSImage(size: size, flipped: false) { _ in
+            NSColor.clear.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            NSColor.systemOrange.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 28, y: 28, width: 72, height: 72), xRadius: 16, yRadius: 16).fill()
+            return true
+        }
+        let normalized = ProcessIdentityResolver.normalizedAppIcon(tiny)
+        let metrics = ProcessIdentityResolver.opaqueContentMetrics(of: normalized)
+        XCTAssertNotNil(metrics)
+        XCTAssertGreaterThan(metrics!.normalizedRect.width, 0.78)
+        XCTAssertLessThan(metrics!.normalizedRect.width, 0.87)
+    }
 }
